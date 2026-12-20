@@ -118,6 +118,7 @@ class XpsStack extends cdk.Stack {
           '.dev.vars',
           '*.log',
           'bun.lock',
+          'test', // dev-only SDK harness + fixtures, not runtime
         ],
       }),
       memorySize: 512,

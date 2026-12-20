@@ -1,0 +1,16 @@
+{
+  "name": "xps-azure-keyvault-sdk-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only official Azure SDK harness for the XPS Key Vault Secrets facade (excluded from Lambda/Docker).",
+  "scripts": {
+    "smoke": "bun run.js"
+  },
+  "dependencies": {
+    "@azure/keyvault-secrets": "^4.12.0"
+  },
+  "overrides": {
+    "@azure/keyvault-common": "2.1.0"
+  }
+}
