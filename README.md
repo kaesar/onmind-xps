@@ -164,6 +164,112 @@ await client.setSecret("my-secret", "value", {
 > request directly so the HTTP-only facade can be tested end-to-end. Use HTTPS
 > and the normal SDK flow in real deployments.
 
+## Azure App Configuration facade (MVP)
+
+Optional HTTP listener exposing a minimal App Configuration REST subset
+compatible with the official `@azure/app-configuration`
+(`AppConfigurationClient`). It starts **only** when
+`XPS_AZURE_APPCONFIG_PORT` is defined (it must differ from `PORT` and from
+`XPS_AZURE_KV_PORT`; all listener ports and collisions are validated before any
+listener starts). It shares the same XPS store, AES-256-GCM envelopes and
+version IDs as the AWS-compatible API and the Key Vault facade.
+
+> **Scope note (mapped as secrets):** This facade stores App Configuration
+> settings as **XPS secrets** (encrypted entries under `secrets`, with XPS
+> version history), **not** as `/parameters` entries. It is an optional
+> App Configuration-compatible adapter over XPS's secrets subsystem, not a full
+> replacement for AWS Parameter Store or a Parameter Store mirror. Non-secret
+> configuration kept in `/parameters` is not exposed through this facade.
+
+> MVP transport is **HTTP only** (no TLS). Terminate TLS in front of it for real
+> deployments. Snapshots, time-travel, RBAC and labels are out of scope; only
+> unlabeled settings are exposed.
+
+Routes:
+
+| Method | Route | Notes |
+|---|---|---|
+| `GET/HEAD` | `/kv` | settings list + `etag` + `@nextLink` (page size 100) |
+| `GET/HEAD` | `/kv/{key}` | current setting (supports `If-Match`/`If-None-Match`, 304) |
+| `PUT` | `/kv/{key}` | create or rotate (`If-None-Match: *`, conditions, 409 if locked) |
+| `DELETE` | `/kv/{key}` | hard delete; returns deleted setting 200, missing 204 |
+| `GET/HEAD` | `/revisions` | all XPS versions as revisions + pagination |
+| `GET/HEAD` | `/keys` | key names (`name` filter) + pagination |
+| `GET/HEAD` | `/labels` | empty `items` (no labels in MVP) |
+| `PUT/DELETE` | `/locks/{key}` | lock/unlock setting (returns setting; missing 404) |
+
+Mapping and limits:
+
+- App Configuration key ↔ XPS secret `name` (stored in `secrets`, never
+  `params`). The full App Configuration key grammar is accepted: non-empty
+  Unicode except `%`, and not `.` or `..` (so
+  `/`, `:`, spaces, `*`, `,`, `\`, `?`, `#`, Unicode, etc. are allowed).
+  Keys that are not valid AWS-API secret names are stored as-is and appear in
+  the XPS store, but cannot be read through the AWS-compatible `/secrets` API
+  validation.
+- Current setting ↔ `currentVersion`; revisions ↔ all XPS versions (version
+  `versionId` is the setting `etag`, UUID v4). `value` is the decrypted string;
+  XPS binary secrets are returned base64. `last_modified` is `secret.updatedAt`
+  for the current setting and `version.createdAt` for revisions.
+- `tags` ↔ `secret.tags` (validated with XPS `validateTags`), `description` ↔
+  `secret.description`, and `content_type`/`locked` live in
+  `secret.ac = { contentType, locked }`, preserving existing secret fields
+  including `kv` metadata. Writes create/rotate XPS versions encrypted with
+  `seal`; `DELETE` hard-deletes the secret and its revisions.
+- Labels are not supported: `label` omitted, empty, `%00` or `\0` means
+  unlabeled. A non-empty label on `PUT` returns `400`; `GET`/`DELETE`/locks with
+  a non-empty label behave as not found/`204`; list filters with a non-empty
+  label return empty items.
+- Combined `key` + `value` + `content_type` + `tags` + `description` size is
+  limited to 10 KB (10240 bytes). Locked setting mutations/deletes return `409`
+  with `type: "https://azconfig.io/errors/key-locked"`.
+- Lists support `$select`, `key`/`name`/`label` filters (`*` wildcard, up to 5
+  comma-separated alternatives, `\` escaping) and repeated exact
+  `tags=name=value` filters. Pagination uses `after`/`After` tokens with
+  `@nextLink` and `Link: <...>; rel="next"`; each list page carries a stable
+  `etag` header/field (including 304 responses and `HEAD` checks for
+  `checkConfigurationSettings`).
+- `api-version` is required and non-empty (opaque, no negotiation); missing or
+  empty returns `400`. Errors are RFC 7807 `application/problem+json`
+  (`{ type, title, name?, detail, status }`) with `x-ms-date` on responses.
+
+Auth:
+
+- Shares `XPS_AZURE_AUTH` (`xid` required in production, `none` dev-only),
+  `XPS_AZURE_XID_URL` and `XPS_AZURE_TENANT` with Key Vault. The expected token
+  `aud` and challenge `resource` use a separate
+  `XPS_AZURE_APPCONFIG_AUDIENCE` (default `https://appconfig.azure.com`) so KV
+  and App Configuration listeners can coexist on the same token issuer.
+
+In XID, grant the machine client scope `https://appconfig.azure.com/.default`:
+
+```text
+svc-xps:REPLACE_WITH_SECRET:https://appconfig.azure.com/.default
+```
+
+Local dev with XID + facade:
+
+```bash
+# XID (:8787)
+cd ../xid && bun run dev
+
+# XPS App Configuration facade (:8445) sharing the store
+cd ../xps
+XPS_AZURE_APPCONFIG_PORT=8445 \
+XPS_AZURE_XID_URL=http://localhost:8787 \
+XPS_AZURE_AUTH=xid \
+bun run dev
+
+# Official SDK harness (dev-only, excluded from Lambda/Docker)
+cd test/azure-appconfig-sdk && bun install
+XID_CLIENT_ID=svc-xps XID_CLIENT_SECRET=REPLACE_WITH_SECRET bun run smoke
+```
+
+For a local no-auth facade (`XPS_AZURE_AUTH=none`), run `bun run dev` with
+`XPS_AZURE_APPCONFIG_PORT=8445`, then
+`cd test/azure-appconfig-sdk && bun install && bun run smoke` (the harness uses
+a dummy `TokenCredential` when `XID_CLIENT_ID` is unset).
+
 ## Configuration
 
 | Var | Default | Use |
@@ -177,14 +283,17 @@ await client.setSecret("my-secret", "value", {
 | `XPS_API_KEY` | — (empty = open) | `x-api-key` gate (except `/health`) |
 | `XPS_CORS_ORIGINS` | `*` | CORS allowlist |
 | `XPS_KMS_KEY_ID` | — (reserved) | no effect in v1 |
-| `XPS_ENV` | `dev` | `production` fails fast without storage/key, and requires `XPS_AZURE_AUTH=xid` for the KV listener |
+| `XPS_ENV` | `dev` | `production` fails fast without storage/key, and requires `XPS_AZURE_AUTH=xid` for enabled Azure facade listeners |
 | `AWS_REGION` | `us-east-1` | DynamoDB / Lambda region |
-| `XPS_AZURE_KV_PORT` | — | if set, starts the Key Vault Secrets HTTP listener on this port (must differ from `PORT`) |
-| `XPS_AZURE_AUTH` | `xid` if `XPS_AZURE_XID_URL` set, else `none` (dev) | KV Bearer auth: `xid` \| `none`; `production` requires `xid` |
+| `XPS_AZURE_KV_PORT` | — | if set, starts the Key Vault Secrets HTTP listener on this port (must differ from `PORT` and App Configuration port) |
+| `XPS_AZURE_APPCONFIG_PORT` | — | if set, starts the App Configuration HTTP listener on this port (must differ from `PORT` and Key Vault port) |
+| `XPS_AZURE_AUTH` | `xid` if `XPS_AZURE_XID_URL` set, else `none` (dev) | Azure facade Bearer auth: `xid` \| `none`; `production` requires `xid` |
 | `XPS_AZURE_XID_URL` | — (`http://localhost:8787` for dev challenge only) | XID origin (required when `xid`) |
 | `XPS_AZURE_TENANT` | `xid` | XID tenant path segment |
-| `XPS_AZURE_AUDIENCE` | `https://vault.azure.net` | expected token `aud` + challenge `resource` |
+| `XPS_AZURE_AUDIENCE` | `https://vault.azure.net` | Key Vault expected token `aud` + challenge `resource` |
 | `XPS_AZURE_VAULT_URL` | request origin (or `X-Forwarded-Proto`/`Host`) | base URL for KV `id`/`nextLink` |
+| `XPS_AZURE_APPCONFIG_AUDIENCE` | `https://appconfig.azure.com` | App Configuration expected token `aud` + challenge `resource` |
+| `XPS_AZURE_APPCONFIG_URL` | request origin (or `X-Forwarded-Proto`/`Host`) | base URL for App Configuration `@nextLink`/`Link` |
 
 ## Other apps integration
 

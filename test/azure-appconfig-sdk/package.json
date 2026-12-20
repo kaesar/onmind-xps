@@ -1,0 +1,14 @@
+{
+  "name": "xps-azure-appconfig-sdk-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only official Azure SDK harness for the XPS App Configuration facade (excluded from Lambda/Docker).",
+  "scripts": {
+    "smoke": "bun run.js"
+  },
+  "dependencies": {
+    "@azure/app-configuration": "^1.13.2",
+    "@azure/core-rest-pipeline": "^1.25.1"
+  }
+}

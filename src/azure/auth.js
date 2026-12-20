@@ -31,7 +31,9 @@ function normalizeOrigin(raw, name) {
   return u.origin;
 }
 
-export function resolveAzureAuthConfig(env = process.env) {
+export function resolveAzureAuthConfig(env = process.env, opts = {}) {
+  const audienceEnv = opts.audienceEnv || "XPS_AZURE_AUDIENCE";
+  const defaultAudience = opts.defaultAudience || "https://vault.azure.net";
   const isProd = (env.XPS_ENV || "dev") === "production";
   const rawMode = String(env.XPS_AZURE_AUTH || "").trim().toLowerCase();
   const rawXidUrl = String(env.XPS_AZURE_XID_URL || "").trim();
@@ -63,9 +65,9 @@ export function resolveAzureAuthConfig(env = process.env) {
     throw new Error("xps: invalid XPS_AZURE_TENANT");
   }
 
-  const rawAudience = String(env.XPS_AZURE_AUDIENCE || "https://vault.azure.net").trim();
-  if (!rawAudience) throw new Error("xps: XPS_AZURE_AUDIENCE must not be empty");
-  const audience = normalizeOrigin(rawAudience, "XPS_AZURE_AUDIENCE");
+  const rawAudience = String(env[audienceEnv] || defaultAudience).trim();
+  if (!rawAudience) throw new Error(`xps: ${audienceEnv} must not be empty`);
+  const audience = normalizeOrigin(rawAudience, audienceEnv);
 
   const issuer = `${xidUrl}/${tenant}`;
   return {
@@ -80,7 +82,7 @@ export function resolveAzureAuthConfig(env = process.env) {
   };
 }
 
-function unauthorized(c, challenge, message) {
+function defaultUnauthorized(c, challenge, message) {
   c.header("WWW-Authenticate", challenge);
   return c.json({ error: { code: "Unauthorized", message } }, 401);
 }
@@ -90,9 +92,11 @@ function selectKey(keys, kid) {
   return keys.length === 1 ? keys[0] : null;
 }
 
-export function createAzureAuth(env = process.env) {
-  const config = resolveAzureAuthConfig(env);
+export function createAzureAuth(env = process.env, opts = {}) {
+  const { unauthorized: unauthorizedHook, ...configOpts } = opts;
+  const config = resolveAzureAuthConfig(env, configOpts);
   const challenge = `Bearer authorization="${config.challengeAuthorization}", resource="${config.audience}"`;
+  const unauthorized = typeof unauthorizedHook === "function" ? unauthorizedHook : defaultUnauthorized;
 
   if (config.mode === "none") {
     console.warn("[xps:azure] XPS_AZURE_AUTH=none — accepting any Bearer token in dev (do not use in production)");
